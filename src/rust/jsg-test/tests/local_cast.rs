@@ -5,6 +5,7 @@
 //! Tests for `impl_local_cast!` conversions added for Float/BigInt typed arrays,
 //! and upcasts to Object (Function -> Object, Array -> Object, `TypedArray` -> Object).
 
+use jsg::FromJS;
 use jsg::ToJsTypedArray;
 use jsg::v8;
 
@@ -358,7 +359,8 @@ fn function_object_roundtrip() {
         assert_eq!(name, "namedFn");
         // Roundtrip back and verify it's still callable
         let back: v8::Local<v8::Function> = obj.try_into().unwrap();
-        assert_eq!(back.call::<u32>(lock, None, &[])?, 42);
+        let result = back.call(lock, None, &[])?;
+        assert_eq!(u32::from_js(lock, result)?, 42);
         Ok(())
     });
 }
@@ -453,6 +455,32 @@ fn shared_buffer_of_a_view_upcasts() {
         assert!(value.is_shared_array_buffer());
         let object: v8::Local<v8::Object> = buffer.into();
         assert!(object.has(lock, "byteLength").unwrap());
+        Ok(())
+    });
+}
+
+/// A `SharedArrayBuffer` casts to its own handle, whose backing store holds its bytes, and an
+/// `ArrayBuffer` does not.
+#[test]
+fn shared_array_buffer_casts_and_has_its_bytes() {
+    let harness = crate::Harness::new();
+    harness.run_in_context(|lock, ctx| {
+        let value = ctx
+            .eval_raw(
+                lock,
+                "(() => { const b = new SharedArrayBuffer(3); new Uint8Array(b).set([7, 8, 9]); \
+                 return b; })()",
+            )
+            .unwrap();
+        let buffer = v8::Local::<v8::SharedArrayBuffer>::try_from(value).unwrap();
+        assert!(v8::Local::<v8::ArrayBuffer>::try_from(value).is_err());
+        let store = buffer.backing_store();
+        assert!(store.is_shared());
+        // SAFETY: nothing else in the test can reach the buffer.
+        assert_eq!(unsafe { store.as_slice(lock) }, &[7, 8, 9]);
+
+        let not_shared = ctx.eval_raw(lock, "new ArrayBuffer(3)").unwrap();
+        assert!(v8::Local::<v8::SharedArrayBuffer>::try_from(not_shared).is_err());
         Ok(())
     });
 }

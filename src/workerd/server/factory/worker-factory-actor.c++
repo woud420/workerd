@@ -6,6 +6,7 @@
 
 #include <workerd/api/actor-state.h>
 #include <workerd/io/actor-cache.h>
+#include <workerd/io/actor-sqlite.h>
 #include <workerd/io/io-context.h>
 #include <workerd/server/actor-id-impl.h>
 #include <workerd/server/workerd-api.h>
@@ -174,7 +175,7 @@ ActorStorage::Impl::Impl(const WorkerFactory& factory,
       sqliteDirectory(actors->replicated()
               ? kj::heap<ClusterDirectory>(vfsDirectory->clone(), *actors)
               : vfsDirectory->clone()),
-      vfs(*sqliteDirectory),
+      vfs(*sqliteDirectory, {.sync = factory.getImpl().options->syncStorage}),
       uniqueKey(kj::mv(uniqueKey)),
       alarmScheduler(kj::heap<AlarmScheduler>(kj::systemPreciseCalendarClock(),
           factory.getImpl().timer,
@@ -242,13 +243,20 @@ void ActorStorage::Impl::cloneFacet(const kj::Directory& dir,
   }
 
   // A source without a database has no data, which is what the destination already has. The WAL
-  // is copied with the database since a crashed process may have left one uncheckpointed; the
-  // SHM only speeds up the first open.
-  for (const auto& suffix: {""_kj, "-wal"_kj, "-shm"_kj}) {
+  // holds commits not yet checkpointed, so it is copied with the database.
+  for (const auto& suffix: {""_kj, "-wal"_kj}) {
     auto src = getSqlitePath(rootKey, srcId, suffix);
     if (!dir.exists(src)) return;
     dir.transfer(
         getSqlitePath(rootKey, dstId, suffix), kj::WriteMode::CREATE, src, kj::TransferMode::COPY);
+  }
+  // A cluster captures a database's commits from its WAL's start, so the copy's WAL is folded
+  // into it, out of the cluster's sight.
+  if (actors->replicated()) {
+    SqliteDatabase::Vfs vfs(dir);
+    SqliteDatabase(vfs, getSqlitePath(rootKey, dstId), kj::WriteMode::MODIFY)
+        .run("PRAGMA wal_checkpoint(TRUNCATE);");
+    dir.tryRemove(getSqlitePath(rootKey, dstId, "-wal"));
   }
 }
 
@@ -274,6 +282,18 @@ kj::Own<ActorStorage> factory_new_actor_storage(const WorkerFactory& factory,
       factory, kj::mv(directory), kj::str(uniqueKey), kj::mv(actors)));
 }
 
+void actor_storage_set_alarm(
+    const ActorStorage& storage, ::rust::Str actor, ::rust::Str name, uint64_t atMs) {
+  auto key = ActorKey(kj::str(actor), name.empty() ? kj::Maybe<kj::String>() : kj::str(name));
+  auto time = kj::UNIX_EPOCH + atMs * kj::MILLISECONDS;
+  auto& scheduler = *storage.getImpl().alarmScheduler;
+  // Only ever earlier: waking an object early is a no-op, late is a missed alarm.
+  KJ_IF_SOME(current, scheduler.getAlarm(key)) {
+    if (current <= time) return;
+  }
+  scheduler.setAlarm(key, time);
+}
+
 void actor_storage_delete_all(const ActorStorage& storage) {
   storage.getImpl().alarmScheduler->deleteAll();
 }
@@ -289,6 +309,17 @@ void actor_storage_delete_facet(const ActorStorage& storage,
   KJ_IF_SOME(index, impl.getFacetTreeIndexIfNotEmpty(dir, key)) {
     impl.deleteFacet(dir, key, *index, index->getId(parentFacetId.orDefault(0), kj::str(name)));
   }
+}
+
+void actor_storage_clear(const ActorStorage& storage, ::rust::Str rootKey) {
+  auto& impl = storage.getImpl();
+  auto& dir = *KJ_UNWRAP_OR(impl.directory, return);
+  auto key = kj::str(rootKey);
+  impl.deleteDescendantStorage(dir, key, 0);
+  for (const auto& suffix: {""_kj, "-wal"_kj, "-shm"_kj}) {
+    dir.tryRemove(impl.getSqlitePath(key, 0, suffix));
+  }
+  dir.tryRemove(kj::Path({kj::str(key, ".facets")}));
 }
 
 void actor_storage_clone_facet(const ActorStorage& storage,
@@ -337,6 +368,10 @@ class ActorHooksImpl final: public Worker::Actor::Loopback,
  public:
   explicit ActorHooksImpl(::rust::Box<ActorHooks> hooks): hooks(kj::mv(hooks)) {}
 
+  const ActorHooks& getHooks() const {
+    return *hooks;
+  }
+
   kj::Own<WorkerInterface> getWorker(IoChannelFactory::SubrequestMetadata metadata) override {
     return hooks->start_request(kj::heap<RequestMetadata>(kj::mv(metadata)));
   }
@@ -357,9 +392,11 @@ class ActorHooksImpl final: public Worker::Actor::Loopback,
   }
   void deleteFacet(kj::StringPtr name) override {
     hooks->delete_facet(toRust(name));
+    lockOutputWhileCommitting();
   }
   void cloneFacet(kj::StringPtr src, kj::StringPtr dst) override {
     hooks->clone_facet(toRust(src), toRust(dst));
+    lockOutputWhileCommitting();
   }
 
   void active() override {
@@ -371,10 +408,21 @@ class ActorHooksImpl final: public Worker::Actor::Loopback,
 
  private:
   ::rust::Box<ActorHooks> hooks;
+
+  // In a cluster a change to the facet tree is acknowledged once it is durable, as a commit is.
+  void lockOutputWhileCommitting() {
+    if (!hooks->replicated()) return;
+    auto& context = IoContext::current();
+    auto commit = result_task_run(hooks->committer()->commit());
+    context.addTask(context.lockOutputWhile(kj::mv(commit)).catch_([](kj::Exception&&) {
+      // A failed commit broke the output gate, which breaks the actor.
+    }));
+  }
 };
 
-// Schedules a root actor's alarms with the namespace's scheduler; the prior task is ignored since
-// everything runs synchronously here.
+// Schedules a root actor's alarms with the namespace's scheduler, at once, and in a cluster indexes
+// them after `priorTask`, as production's alarm manager orders its requests: the index takes them
+// in the order they were made.
 class ActorSqliteHooks final: public ActorSqlite::Hooks {
  public:
   ActorSqliteHooks(kj::Own<ActorStorage::Impl> storage, ActorKey actor)
@@ -383,15 +431,33 @@ class ActorSqliteHooks final: public ActorSqlite::Hooks {
 
   kj::Promise<void> scheduleRun(
       kj::Maybe<kj::Date> newAlarmTime, kj::Promise<void> priorTask) override {
+    uint64_t atMs = 0;
     KJ_IF_SOME(scheduledTime, newAlarmTime) {
-      // TODO(cluster): an alarm must follow its object between instances.
-      JSG_REQUIRE(
-          !storage->actors->replicated(), Error, "Alarms are not yet supported in cluster mode.");
       storage->alarmScheduler->setAlarm(actor, scheduledTime);
+      atMs = (scheduledTime - kj::UNIX_EPOCH) / kj::MILLISECONDS;
     } else {
       storage->alarmScheduler->deleteAlarm(actor);
     }
-    return kj::READY_NOW;
+    if (!storage->actors->replicated()) return kj::READY_NOW;
+    // A new or earlier alarm is in the cluster's index before the commit setting it starts, so
+    // that a peer wakes the object if this instance dies once it is durable, acknowledged or not.
+    auto name = kj::str(kj::Maybe<kj::StringPtr>(actor.name).orDefault(""_kj));
+    return priorTask.then(
+        [storage = kj::addRef(*storage), id = kj::str(actor.actorId), name = kj::mv(name), atMs]() {
+      return result_task_run(storage->actors->alarm_set(toRust(id), toRust(name), atMs));
+    });
+  }
+
+  // The object came here with an alarm at `time`, which this instance has not scheduled. A failed
+  // index write is written again by the index's next tidy.
+  void opened(kj::Date time) {
+    storage->alarmScheduler->setAlarm(actor, time);
+    auto name = kj::Maybe<kj::StringPtr>(actor.name).orDefault(""_kj);
+    auto atMs = (time - kj::UNIX_EPOCH) / kj::MILLISECONDS;
+    result_task_run(storage->actors->alarm_opened(toRust(actor.actorId), toRust(name), atMs))
+        .detach([](kj::Exception&& e) {
+      KJ_LOG(WARNING, "indexing an alarm that came with its object failed", e);
+    });
   }
 
  private:
@@ -428,10 +494,13 @@ Worker::Actor::MakeActorCacheFunc makeActorCacheFunc(kj::Own<ActorStorage::Impl>
     }
 
     kj::Own<ActorSqlite::Hooks> sqliteHooks;
+    kj::Maybe<ActorSqliteHooks&> rootHooks;
     uint selfId = facetId.orDefault(0);
     if (facetId == kj::none) {
-      sqliteHooks =
+      auto root =
           kj::heap<ActorSqliteHooks>(kj::addRef(*storage), ActorKey(rootKey.asPtr(), actorName));
+      rootHooks = *root;
+      sqliteHooks = kj::mv(root);
     } else {
       sqliteHooks = kj::heap<FacetAlarmHooks>();
     }
@@ -444,7 +513,7 @@ Worker::Actor::MakeActorCacheFunc makeActorCacheFunc(kj::Own<ActorStorage::Impl>
     db->run("PRAGMA journal_mode=WAL;");
     db->afterReset([storage = kj::addRef(*storage), rootKey = kj::str(rootKey), selfId](
                        SqliteDatabase& db) mutable {
-      storage->actors->database_reset(toRust(rootKey));
+      storage->actors->database_reset(toRust(storage->getSqlitePath(rootKey, selfId).toString()));
       db.run("PRAGMA journal_mode=WAL;");
       storage->deleteDescendantStorage(*KJ_ASSERT_NONNULL(storage->directory), rootKey, selfId);
     });
@@ -457,6 +526,15 @@ Worker::Actor::MakeActorCacheFunc makeActorCacheFunc(kj::Own<ActorStorage::Impl>
       committer = kj::none;
     }
     auto sqlite = kj::heap<ActorSqlite>(kj::mv(db), outputGate, kj::mv(commit), *sqliteHooks);
+    KJ_IF_SOME(root, rootHooks) {
+      if (storage->actors->replicated()) {
+        KJ_IF_SOME(alarm, sqlite->getAlarm({}).tryGet<kj::Maybe<kj::Date>>()) {
+          KJ_IF_SOME(time, alarm) {
+            root.opened(time);
+          }
+        }
+      }
+    }
     return sqlite.attach(kj::mv(sqliteHooks));
   };
 }
@@ -510,9 +588,10 @@ kj::Own<ContainerClient> getContainerClient(WorkerFactory::Impl& factory,
   auto previousCleanup = state.cleanup.addBranch();
   state.canceler.cancel("a new container client took the container over"_kj);
   auto client = kj::refcounted<ContainerClient>(factory.byteStreamFactory, factory.timer,
-      factory.network, kj::str(docker.getSocketPath()), kj::mv(id), kj::mv(imageName),
-      kj::str(docker.getContainerEgressInterceptorImage()), kj::mv(sessionId), factory.tasks,
-      kj::mv(previousCleanup), [&state, &tasks = factory.tasks](kj::Promise<void> cleanup) {
+      factory.network, factory.weakNetwork.addWeak(), kj::str(docker.getSocketPath()), kj::mv(id),
+      kj::mv(imageName), kj::str(docker.getContainerEgressInterceptorImage()), kj::mv(sessionId),
+      factory.tasks, kj::mv(previousCleanup),
+      [&state, &tasks = factory.tasks](kj::Promise<void> cleanup) {
     // The client's shutdown began: the next incarnation of the actor gets a new client.
     state.client = kj::none;
     state.cleanup = state.canceler.wrap(kj::mv(cleanup)).catch_([](kj::Exception&&) {}).fork();
@@ -523,6 +602,16 @@ kj::Own<ContainerClient> getContainerClient(WorkerFactory::Impl& factory,
 }
 
 }  // namespace
+
+void stamp_current_actor_cause(RequestMetadata& metadata) {
+  if (!IoContext::hasCurrent()) return;
+  KJ_IF_SOME(actor, IoContext::current().getActor()) {
+    auto loopback = actor.getLoopback();
+    KJ_IF_SOME(hooks, kj::dynamicDowncastIfAvailable<ActorHooksImpl>(*loopback)) {
+      hooks.getHooks().stamp_cause(metadata);
+    }
+  }
+}
 
 ActorHandle::ActorHandle(kj::Own<Worker::Actor::FacetManager> hooks,
     kj::Own<RequestTracker> tracker,
@@ -595,8 +684,8 @@ kj::Own<ActorHandle> worker_new_actor(const CompiledWorker& worker,
   auto actor = kj::refcounted<Worker::Actor>(impl.getWorker(), *requestTracker, kj::mv(actorId),
       true, kj::mv(makeActorCache), classNameStr.asPtr(), kj::mv(propsValue), kj::mv(makeStorage),
       kj::addRef(*actorHooks), impl.timerChannel, kj::refcounted<ActorObserver>(),
-      hibernationManager.map([](kj::Rc<HibernationManager>& m) { return m.toOwn(); }),
-      hibernationEventTypeId, kj::mv(containerClient), kj::mv(images), *actorHooks);
+      kj::mv(hibernationManager), hibernationEventTypeId, kj::mv(containerClient), kj::mv(images),
+      *actorHooks);
   return kj::heap<ActorHandle>(kj::mv(actorHooks), kj::mv(requestTracker), kj::mv(actor));
 }
 
@@ -608,13 +697,20 @@ kj::Promise<void> actor_broken(kj::Own<ActorBroken> broken) {
   return kj::mv(*broken);
 }
 
-void actor_abort(const ActorHandle& actor, const AbortReason& reason) {
-  // Raising the reason across the bridge is the bridge's own KjError -> kj::Exception conversion.
-  KJ_IF_SOME(exception, kj::runCatchingExceptions([&]() { reason.raise(); })) {
-    actor.getActor().abort(exception);
-  } else {
-    actor.getActor().shutdown(0, kj::none);
-  }
+void actor_abort(const ActorHandle& actor, kj::Exception reason) {
+  actor.getActor().abort(reason);
+}
+
+void actor_stop(const ActorHandle& actor) {
+  actor.getActor().shutdown(0, kj::none);
+}
+
+bool actor_has_on_hibernate_handler(const ActorHandle& actor) {
+  return actor.getActor().hasOnHibernateHandler();
+}
+
+bool actor_is_shared(const ActorHandle& actor) {
+  return actor.getActor().isShared();
 }
 
 kj::Promise<kj::Own<ActorLock>> actor_lock(const ActorHandle& actor) {
@@ -629,7 +725,7 @@ bool actor_shutdown(
   KJ_IF_SOME(asyncLock, lock) {
     KJ_IF_SOME(manager, actor.getHibernationManager()) {
       actor.getWorker().runInLockScope(
-          *asyncLock, [&](Worker::Lock& lock) { manager.hibernateWebSockets(lock); });
+          *asyncLock, [&](Worker::Lock& lock) { manager->hibernateWebSockets(lock); });
     }
   }
   actor.shutdown(0, KJ_EXCEPTION(DISCONNECTED, kj::str(reason)));
@@ -653,8 +749,7 @@ void actor_close_storage(const ActorHandle& actor) {
 }
 
 kj::Maybe<kj::Rc<HibernationManager>> actor_hibernation_manager(const ActorHandle& actor) {
-  return actor.getActor().getHibernationManager().map(
-      [](HibernationManager& m) { return kj::Rc<HibernationManager>(m.addRef()); });
+  return actor.getActor().getHibernationManager();
 }
 
 kj::Promise<FacetStartInfo> facet_start_resolve(kj::Own<FacetStart> start) {
@@ -676,6 +771,20 @@ kj::Promise<void> factory_shutdown_containers(const WorkerFactory& factory) {
   kj::Vector<kj::Promise<void>> cleanups(impl.containers.size());
   for (auto& entry: impl.containers) {
     // A client's shutdown replaces its entry's `cleanup`.
+    KJ_IF_SOME(client, entry.value->client) client.shutdown();
+    cleanups.add(entry.value->cleanup.addBranch());
+  }
+  return kj::joinPromises(cleanups.releaseAsArray());
+}
+
+kj::Promise<void> factory_stop_container(
+    const WorkerFactory& factory, ::rust::Str uniqueKey, ::rust::Str actor) {
+  auto& impl = factory.getImpl();
+  // Container ids end in `<uniqueKey>-<actorId>` (getContainerClient).
+  auto suffix = kj::str("-", uniqueKey, "-", actor);
+  kj::Vector<kj::Promise<void>> cleanups;
+  for (auto& entry: impl.containers) {
+    if (!entry.key.endsWith(suffix)) continue;
     KJ_IF_SOME(client, entry.value->client) client.shutdown();
     cleanups.add(entry.value->cleanup.addBranch());
   }
